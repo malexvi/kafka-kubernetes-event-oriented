@@ -1,559 +1,316 @@
-# SFR - Kafka Kubernetes Event-Oriented
+# SFR — Kafka / Kubernetes Event-Oriented
 
-Este projeto é uma arquitetura orientada a eventos (**Event-Driven Architecture**) de alto desempenho e resiliência, projetada para gerenciar e processar fluxos de entrega de encomendas.
+Arquitetura **orientada a eventos** (Event-Driven Architecture) para processar fluxos de entrega de encomendas.
 
-O ecossistema é composto por um orquestrador central (**sfr-orchestrator-api**) e microsserviços especialistas (**workers**) que reagem assincronamente a eventos de domínio.
-
-A comunicação entre os serviços é realizada de forma confiável utilizando **Apache Kafka** com serialização de dados estruturada em **Apache Avro** e governança de contratos via **Confluent Schema Registry**.
+Um orquestrador central (**sfr-orchestrator-api**) recebe a intenção de entrega via HTTP e a distribui, de forma assíncrona e confiável, para microsserviços especialistas (**workers**) através do **Apache Kafka**, com serialização em **Apache Avro** e governança de contratos via **Confluent Schema Registry**.
 
 ---
 
-# Arquitetura e Padrões de Projeto
+## Status atual do projeto
 
-A aplicação foi desenhada sob padrões de engenharia de software corporativo:
+Este projeto está em construção incremental. A tabela abaixo separa o que **já está implementado** do que é **planejado**, para que os diagramas e as garantias descritas mais abaixo sejam lidos no contexto correto.
 
-## Ports and Adapters (Arquitetura Hexagonal)
+| Componente | Papel | Situação |
+|---|---|---|
+| **sfr-orchestrator-api** | Entrada HTTP, persistência e Transactional Outbox | ✅ Implementado |
+| **sfr-worker-region** | Enriquecimento: define região e peso cubado | ✅ Implementado |
+| **sfr-worker-definer** | Definir o tipo de entrega (`AIR` / `ROAD` / `LOCAL`) a partir da região/peso | ⏳ Esqueleto (sem consumidor/lógica) |
+| **Consumidor de resposta no orquestrador** | Consumir o resultado e avançar o status do pedido | ⏳ Planejado |
 
-Desacoplamento estrito entre a regra de negócio central (`domain` e `application`) e os detalhes de infraestrutura externa (`adapters` de persistência, web e mensageria).
-
-## Transactional Outbox Pattern
-
-Implementado na API do orquestrador para garantir consistência atômica entre a gravação no banco de dados relacional e a publicação de eventos no Kafka.
-
-Isso blinda o sistema contra perda de dados decorrentes de falhas temporárias de rede ou indisponibilidade do broker.
-
-## Idempotência de Mensageria
-
-Configurações de produtor resiliente no Kafka garantindo entrega única (**Exactly-Once Processing**) sem duplicações acidentais.
+> **Consequência prática hoje:** o `sfr-worker-region` publica o `RegionDefinedEvent` no tópico `package-delivery-response-topic`, mas **ainda não há consumidor** para esse tópico. Portanto o pipeline atual vai de ponta a ponta apenas até o Worker Region, e o pedido permanece no estado `STARTED` (ver [Diagrama de Estados](#diagrama-de-estados)).
 
 ---
 
-# Tecnologias Utilizadas
+## Arquitetura e padrões de projeto
 
-* Java 21 (LTS) utilizando recursos modernos como **Records** e **Sealed Interfaces**
-* Spring Boot 3.5.x
+### Ports and Adapters (Arquitetura Hexagonal)
 
-    * Spring Web
-    * Spring Data JPA
-    * Spring Kafka
-    * Spring Validation
-* Apache Kafka 3.7.0 (modo KRaft, sem dependência de ZooKeeper)
-* Confluent Schema Registry 7.6.0
-* Apache Avro 1.11.3
-* PostgreSQL 15
-* Docker & Docker Compose
-* Project Lombok
+Desacoplamento estrito entre a regra de negócio central (`domain` / `application` / `service`) e os detalhes de infraestrutura (`adapters` de persistência, web e mensageria). Ex.: a integração com o ViaCEP no Worker Region fica isolada no `AddressIntegrationAdapter`, que implementa a porta `AddressIntegrationPort` — a regra de negócio não conhece OpenFeign.
 
----
+### Transactional Outbox (orquestrador)
 
-# Pré-requisitos
+Para não cair no *dual-write problem* (gravar no banco **e** publicar no Kafka como duas operações independentes), o orquestrador grava, **na mesma transação do banco**, o registro de negócio (`package_delivery`) e um evento na tabela `outbox_events`. Um relay (`OutboxRelayScheduler`, `fixedDelay = 200ms`) lê os eventos não processados, publica no Kafka e só então marca `processed = true`.
 
-Para rodar este projeto localmente, certifique-se de possuir:
+### Read-Process-Write com transação Kafka (worker-region)
 
-* Java Development Kit (JDK) 21 ou superior
-* Docker e Docker Compose instalados e com o daemon ativo
-* Maven 3.9+ (opcional, pois o projeto inclui o Maven Wrapper `./mvnw`)
-* Cliente HTTP para testes de API:
+O Worker Region consome, processa e publica dentro de uma transação Kafka (`transaction-id-prefix = tx-worker-region-`, consumidor com `isolation.level = read_committed`). O avanço do offset de consumo e a mensagem produzida são commitados atomicamente pelo broker.
 
-    * Postman
-    * Insomnia
-    * REST Client (VS Code)
+> **Nota de precisão (importante):** a escrita no PostgreSQL do worker é feita por um `@Transactional` do **JPA**, que é um *transaction manager diferente* do `KafkaTransactionManager`. Os dois **não estão encadeados**, então isto é um **best-effort 1PC**, não um commit atômico único DB+Kafka. A idempotência real vem do fato de `region_processing` usar **`orderId` como chave primária** — um reprocessamento vira `merge`/upsert da mesma linha, sem duplicar. Ver [Garantias de entrega](#garantias-de-entrega).
 
 ---
 
-# Geração de Código Apache Avro
+## Diagrama de Sequência
 
-Os esquemas de dados orientados a eventos estão declarados no formato Avro dentro do diretório src/main/resources/avro/ (ex: RequestStartedEvent.avsc). Como os stubs e classes Java gerados a partir desses contratos não são enviados ao repositório git (ficam isolados na pasta target/), é obrigatório gerar os fontes antes de rodar as aplicações pela primeira vez, caso contrário sua IDE apontará erros de compilação.
+Fluxo completo de um `POST /api/delivery`, atravessando os três serviços e os dois tópicos. A parte tracejada/`--x` é o que ainda **não** existe.
 
-Para compilar os esquemas assíncronos e gerar as classes de dados automaticamente, navegue até a pasta do módulo correspondente e utilize o comando do Maven:
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant API as Orchestrator API
+    participant DBo as PostgreSQL (Orchestrator)
+    participant Relay as Outbox Relay (Scheduler)
+    participant T1 as Kafka<br/>package-delivery-topic
+    participant WR as Worker Region
+    participant Cep as ViaCEP (HTTP)
+    participant DBr as PostgreSQL (Region)
+    participant T2 as Kafka<br/>package-delivery-response-topic
+    participant WD as Worker Definer (PLANEJADO)
 
-```cd sfr-orchestrator-api
-mvn clean compile 
+    Client->>API: POST /api/delivery
+    Note over API: Interceptor gera/propaga X-Correlation-ID (MDC)
+    activate API
+    API->>DBo: BEGIN tx (JPA)
+    API->>DBo: INSERT package_delivery (status = STARTED)
+    API->>DBo: INSERT outbox_events (processed = false)
+    API->>DBo: COMMIT tx
+    API-->>Client: 201 Created (X-Correlation-ID)
+    deactivate API
+
+    loop a cada 200ms
+        Relay->>DBo: SELECT eventos não processados
+        alt há eventos pendentes
+            Relay->>T1: send(RequestStartedEvent) [Avro]
+            T1-->>Relay: ack
+            Relay->>DBo: UPDATE outbox processed = true
+        end
+    end
+
+    T1->>WR: consume(RequestStartedEvent)
+    activate WR
+    Note over WR: abre Kafka tx (tx-worker-region-) + JPA tx
+    WR->>Cep: GET UF (CEP origem)
+    WR->>Cep: GET UF (CEP destino)
+    Cep-->>WR: UFs
+    Note over WR: calcula região (SAME/DISTANT) + peso cubado (fator 300)
+    WR->>DBr: UPSERT region_processing (PK = orderId)
+    WR->>T2: send(RegionDefinedEvent) [uncommitted]
+    Note over WR: commit JPA, depois commit Kafka (offset + msg)
+    deactivate WR
+
+    T2--xWD: sem consumidor hoje (worker-definer não implementado)
 ```
 
+---
 
+## Diagrama de Fluxo
 
-(Caso esteja utilizando o Maven Wrapper do projeto, execute ./mvnw clean compile).
+Visão macro dos componentes e do sentido dos dados. Linhas tracejadas = planejado.
 
-Este comando invocará o avro-maven-plugin, gerando as classes Java necessárias em target/generated-sources/avro/. Se a sua IDE não reconhecer os arquivos gerados imediatamente, clique com o botão direito na pasta raiz do projeto e selecione a opção Maven -> Reload Project.
+```mermaid
+flowchart TD
+    C(["Cliente"]) -->|"POST /api/delivery"| API["Orchestrator API"]
+    API -->|"@Transactional (JPA)"| DBW[("package_delivery + outbox_events")]
+    DBW --> REL{"Outbox Relay<br/>fixedDelay 200ms"}
+    REL -->|"Avro: RequestStartedEvent"| T1[["package-delivery-topic"]]
+    T1 --> WR["Worker Region"]
+    WR -->|"OpenFeign"| CEP[("ViaCEP API")]
+    WR -->|"UPSERT (PK orderId)"| DBR[("region_processing")]
+    WR -->|"Avro: RegionDefinedEvent"| T2[["package-delivery-response-topic"]]
+    T2 -.->|"planejado"| WD["Worker Definer<br/>define AIR / ROAD / LOCAL"]
+    WD -.->|"planejado"| API2["Consumer no Orchestrator<br/>avança status do pedido"]
 
-#  Como Rodar o Projeto
+    classDef planned stroke-dasharray: 5 5,opacity:0.7;
+    class WD,API2 planned;
+```
 
-Existem duas formas distintas de subir e testar o projeto.
+---
 
-## Cenário 1: Rodar a Infraestrutura e Depurar a Aplicação Localmente
+## Diagrama de Estados
 
-Recomendado para desenvolvimento, debugging e testes rápidos.
+### Ciclo de vida do pedido (`DeliveryStatus`)
 
-### 1. Iniciar os Serviços de Infraestrutura
+O enum já modela os quatro estados do pipeline completo, mas **apenas `STARTED` é alcançado hoje** (as demais transições dependem dos componentes planejados).
 
-Na raiz do projeto:
+```mermaid
+stateDiagram-v2
+    [*] --> STARTED: POST /api/delivery (orchestrator)
+    STARTED --> PENDING_DELIVERY_TYPE: RegionDefinedEvent consumido (planejado)
+    PENDING_DELIVERY_TYPE --> DELIVERY_TYPE_DEFINED: Worker Definer resolve tipo (planejado)
+    DELIVERY_TYPE_DEFINED --> FINISHED: conclusão (planejado)
+    FINISHED --> [*]
+
+    note right of STARTED
+        Único estado alcançado no
+        pipeline atual: não há consumidor
+        da resposta para avançar o pedido.
+    end note
+```
+
+### Ciclo de vida do evento na Outbox
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: INSERT outbox_events (processed = false)
+    PENDING --> PUBLISHING: relay seleciona evento
+    PUBLISHING --> PROCESSED: ack do broker + UPDATE processed = true
+    PUBLISHING --> PENDING: falha no envio (retry no próximo ciclo)
+    PROCESSED --> [*]
+```
+
+---
+
+## Contratos de eventos e tópicos
+
+| Tópico | Produtor | Consumidor | Contrato (Avro) |
+|---|---|---|---|
+| `package-delivery-topic` | Orchestrator (via Outbox Relay) | Worker Region | `RequestStartedEvent` |
+| `package-delivery-response-topic` | Worker Region | *(nenhum — planejado: Worker Definer)* | `RegionDefinedEvent` |
+
+**Observação sobre os nomes dos eventos:** internamente o orquestrador materializa o evento como `DeliveryRequestedEvent` (JSON persistido na tabela `outbox_events`) e o converte para o contrato de fio `RequestStartedEvent` (Avro) no momento da publicação. São o mesmo evento de domínio em duas representações.
+
+---
+
+## Garantias de entrega
+
+Descrição honesta das garantias reais (e não apenas das configurações ligadas):
+
+- **Producer do orquestrador:** idempotente (`enable.idempotence: true`, `acks: all`), **não** transacional. Combinado com o Outbox, a entrega ao tópico é **at-least-once**: um crash entre o `ack` do broker e o `UPDATE processed = true` faz o evento ser reenviado no próximo ciclo.
+- **Worker Region:** `read-process-write` com transação Kafka (consumo + produção atômicos). A escrita no PostgreSQL é um efeito colateral **fora** da transação Kafka (best-effort 1PC).
+- **Efeito líquido (effectively-once):** as duplicatas possíveis acima são absorvidas porque **`region_processing` tem `orderId` como chave primária** → reprocessar o mesmo pedido faz `merge`/upsert, não duplica. Ou seja: *at-least-once na malha + consumidor idempotente = processamento efetivamente único*.
+
+---
+
+## Infraestrutura e portas (ambiente local)
+
+| Serviço | Container | Porta host | Porta interna |
+|---|---|---|---|
+| Kafka (KRaft, single-node) | `kafka` | `9094` (EXTERNAL) | `9092` (interno) |
+| Schema Registry | `schema-registry` | `8085` | `8081` |
+| PostgreSQL — Orchestrator | `db-orchestrator` | `5433` | `5432` |
+| PostgreSQL — Worker Definer | `db-worker-definer` | `5434` | `5432` |
+| PostgreSQL — Worker Region | `db-worker-region` | `5435` | `5432` |
+| App Orchestrator | `sfr-orchestrator-api` | `8080` | `8080` |
+| App Worker Definer | `sfr-worker-definer` | `8081` | `8080` |
+| App Worker Region | `sfr-worker-region` | `8082` | `8080` |
+
+Os profiles `local-dev` (em `application-local-dev.yml`) já apontam para as portas expostas acima, para rodar as aplicações fora do Docker contra a infraestrutura em containers.
+
+---
+
+## Tecnologias utilizadas
+
+- **Java 21 (LTS)** — Records e eventos imutáveis
+- **Spring Boot 3.5.x** — Web, Data JPA, Kafka, Validation
+- **Apache Kafka 3.7.0** (modo KRaft, sem ZooKeeper)
+- **Confluent Schema Registry 7.6.0** + **Apache Avro 1.11.3**
+- **PostgreSQL 15**
+- **OpenFeign** (integração ViaCEP no Worker Region)
+- **Docker & Docker Compose**
+- **Project Lombok**
+
+---
+
+## Pré-requisitos
+
+- JDK 21+
+- Docker e Docker Compose (daemon ativo)
+- Maven 3.9+ (opcional — há Maven Wrapper `./mvnw`)
+- Cliente HTTP para testes (Postman / Insomnia / REST Client) — ou use os alvos do `Makefile`
+
+---
+
+## Geração de código Avro
+
+Os contratos ficam em `src/main/resources/avro/` (ex.: `RequestStartedEvent.avsc`). As classes Java geradas **não** são versionadas (ficam em `target/generated-sources/avro/`), então é obrigatório gerá-las antes da primeira execução:
 
 ```bash
+cd sfr-orchestrator-api
+./mvnw clean compile     # ou: make avro-gen
+```
+
+Isso aciona o `avro-maven-plugin`. Se a IDE não reconhecer os fontes gerados, recarregue o projeto Maven.
+
+---
+
+## Como rodar o projeto
+
+### Cenário 1 — Infra em container, aplicação local (debug)
+
+Recomendado para desenvolvimento.
+
+```bash
+# Sobe só Kafka, Schema Registry e os bancos
 docker compose up -d kafka schema-registry db-orchestrator db-worker-definer db-worker-region
+# (ou) make infra-dev
+
+docker compose ps    # ou: make status
 ```
 
-Verifique os contêineres:
-
-```bash
-docker compose ps
-```
-
-### 2. Configurar o Profile Local
-
-Cada aplicação possui um profile customizado chamado:
-
-```text
-local-dev
-```
-
-Configurado em:
-
-```text
-application-local-dev.yml
-```
-
-Este profile redireciona as URLs internas do Docker para as portas expostas localmente.
-
-Exemplos:
-
-* PostgreSQL Orchestrator → `localhost:5433`
-* Kafka → `localhost:9094`
-
-### 3. Iniciar o Orquestrador Fora do Docker
-
-#### Via Terminal
+Rode cada aplicação com o profile `local-dev`:
 
 ```bash
 cd sfr-orchestrator-api
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=local-dev
-```
+# (ou, para o orquestrador) make run-orch
 
-#### Via IDE (IntelliJ IDEA / VS Code)
-
-1. Importe o projeto Maven.
-2. Abra a configuração de execução da classe:
-
-```text
-SfrOrchestratorApiApplication
-```
-
-3. Configure o profile:
-
-```text
-local-dev
-```
-
-4. Execute em modo Debug.
-
----
-
-## Cenário 2: Rodar Toda a Arquitetura Dentro de Contêineres
-
-Ideal para homologação, demonstrações e validações integradas.
-
-### 1. Build e Inicialização Completa
-
-Na raiz do projeto:
-
-```bash
-docker compose up -d --build
-```
-
-### 2. Encerrar o Ambiente
-
-```bash
-docker compose down
-```
-
----
-
-# Testando o Fluxo de Entrada
-
-Com o orquestrador ativo, envie uma requisição HTTP para registrar uma intenção de entrega.
-
-## Endpoint
-
-```http
-POST http://localhost:8080/api/delivery
-```
-
-## Headers
-
-```http
-Content-Type: application/json
-```
-
-## Corpo da Requisição
-
-```json
-{
-  "height": 15.5,
-  "width": 20.0,
-  "length": 30.0,
-  "weight": 2.5,
-  "originZipCode": "01001000",
-  "destinationZipCode": "20001000"
-}
-```
-
----
-
-#  O que acontece em background?
-
-1. O controller recebe a requisição.
-2. Os CEPs e dimensões são validados.
-3. A requisição é delegada para o `PackageDeliveryService`.
-4. O registro é persistido com:
-
-    * Status `STARTED`
-    * `correlationId` global
-5. Dentro da mesma transação do banco:
-
-    * Um registro é inserido na tabela `outbox_events`.
-6. O `OutboxRelayScheduler` processa eventos pendentes.
-7. O evento `RequestStartedEvent` é serializado em Avro.
-8. O evento é publicado no tópico Kafka:
-
-```text
-package-delivery-topic
-```
-
-9. Após confirmação de entrega ao broker:
-
-    * O registro da Outbox é marcado como processado.
-
----
-
-# Fluxo Resumido
-
-```text
-HTTP Request
-     │
-     ▼
-Orchestrator API
-     │
-     ▼
-PostgreSQL
-     │
-     ├── Delivery Record
-     └── Outbox Event
-              │
-              ▼
-     Outbox Relay Scheduler
-              │
-              ▼
-       Apache Kafka
-              │
-              ▼
-         Workers
-              │
-              ▼
- Processamento Assíncrono
-```
-
-SFR Worker Region (Worker 1)
-
-O Worker Region é o primeiro microsserviço especialista da malha assíncrona. Ele é responsável por enriquecer os dados da entrega, calcular métricas logísticas e integrar-se com serviços externos de geolocalização.
-
-Responsabilidades de Negócio
-
-Cálculo de Peso Cubado: Aplica a fórmula oficial de cubagem rodoviária/aérea padrão (Fator 300) com base nas dimensões (altura, largura, comprimento) contidas no evento de entrada.
-
-Mapeamento de Região Geográfica: Determina se a entrega ocorrerá em uma área metropolitana (SAME_REGION) ou demandará transferência interestadual (DISTANT_REGION).
-
-Padrões Arquiteturais Específicos
-
-Enquanto o Orquestrador utiliza o padrão Transactional Outbox por ser o ponto de entrada síncrono (HTTP) do sistema, este Worker é puramente orientado a eventos e utiliza uma abordagem arquitetural diferente:
-
-Exactly-Once Semantics (EOS) / Transações Kafka-Centric
-
-Este serviço resolve o problema da Escrita Dupla (Dual-Write Problem) de forma nativa e sem tabelas auxiliares. O processamento ocorre dentro de uma transação atômica gerenciada pelo KafkaTransactionManager em conjunto com o Spring Data JPA:
-
-A mensagem só é consumida pelo listener.
-
-O processamento e integração externa ocorrem.
-
-O estado é salvo no banco de dados local (db-worker-region).
-
-A mensagem de resposta é publicada no tópico de destino.
-
-Commit Atômico: O commit do PostgreSQL e o avanço do offset do Kafka acontecem simultaneamente. Se qualquer falha ocorrer (ex: queda de rede, API externa fora do ar, falha no banco), a operação sofre Rollback Automático, o envio da resposta é abortado e a mensagem original é reprocessada, garantindo zero perda ou duplicação de dados.
-
-O consumidor do Worker está configurado com isolation.level=read_committed, e o produtor possui um transaction-id-prefix para garantir resiliência contra crash/reinicialização do Pod.
-
-Integração com OpenFeign (Outbound Adapter)
-
-A consulta das UF (Estados) dos CEPs é feita consultando a API pública do ViaCEP.
-Respeitando a Clean Architecture (Ports and Adapters), a regra de negócio central não conhece o OpenFeign. A comunicação HTTP está isolada na classe AddressIntegrationAdapter, que implementa a porta AddressIntegrationPort.
-
-Fluxo de Processamento do Worker
-
-Apache Kafka (Tópico de Entrada)
-│
-▼
-[ Consume ] RequestStartedEvent
-│
-├── 1. Abre Transação Spring / Kafka
-│
-├── 2. [ HTTP/GET ] OpenFeign -> ViaCEP API (Consulta UF Origem e Destino)
-│
-├── 3. Executa Regras de Negócio (Cubagem e Roteamento)
-│
-├── 4. [ PostgreSQL ] Salva entidade `RegionProcessing`
-│
-├── 5. [ Produce ] Publica RegionDefinedEvent (UNCOMMITTED)
-│
-└── 6. Commit Global Atômico (DB Commit + Kafka Offset Sync)
-│
-▼
-Apache Kafka (Tópico de Saída)
-
-
-Consumo e Produção (Tópicos)
-
-Consome de: package-delivery-topic
-
-Contrato de Entrada: RequestStartedEvent.avsc
-
-Produz para: package-delivery-response-topic
-
-Contrato de Saída: RegionDefinedEvent.avsc (Enriquecido com region e cubedWeight)
-
-Como rodar o Worker isoladamente
-
-Garanta que a infraestrutura (Kafka, Schema Registry, DBs) esteja rodando via Docker.
-
-Certifique-se de compilar os schemas Avro primeiro:
-
-cd sfr-worker-region
+cd ../sfr-worker-region
 ./mvnw clean compile -U
-
-
-Suba a aplicação com o profile de desenvolvimento:
-
-./mvnw spring-boot:run -Dspring-boot.run.profiles=local-dev
-
-
-Envie o curl no Orquestrador. Você verá os logs do Worker Region capturando o evento, consultando o ViaCEP, calculando o peso cubado e enviando o novo evento para o Kafka na mesma fração de segundo!# SFR Worker Region (Worker 1)
-
-O **Worker Region** é o primeiro microsserviço especialista da malha assíncrona. Ele é responsável por enriquecer os dados da entrega, calcular métricas logísticas e integrar-se com serviços externos de geolocalização.
-
----
-
-## Responsabilidades de Negócio
-
-### Cálculo de Peso Cubado
-
-Aplica a fórmula oficial de cubagem rodoviária/aérea padrão (**Fator 300**) com base nas dimensões (**altura, largura e comprimento**) contidas no evento de entrada.
-
-### Mapeamento de Região Geográfica
-
-Determina se a entrega ocorrerá em uma área metropolitana (**SAME_REGION**) ou demandará transferência interestadual (**DISTANT_REGION**).
-
----
-
-## Padrões Arquiteturais Específicos
-
-Enquanto o **Orquestrador** utiliza o padrão **Transactional Outbox** por ser o ponto de entrada síncrono (HTTP) do sistema, este Worker é puramente orientado a eventos e utiliza uma abordagem arquitetural diferente.
-
-### Exactly-Once Semantics (EOS) / Transações Kafka-Centric
-
-Este serviço resolve o problema da **Escrita Dupla (Dual-Write Problem)** de forma nativa e sem tabelas auxiliares.
-
-O processamento ocorre dentro de uma transação atômica gerenciada pelo **KafkaTransactionManager** em conjunto com o **Spring Data JPA**:
-
-1. A mensagem é consumida pelo listener.
-2. O processamento e integrações externas são executados.
-3. O estado é persistido no banco de dados local (`db-worker-region`).
-4. A mensagem de resposta é publicada no tópico de destino.
-
-#### Commit Atômico
-
-O commit do PostgreSQL e o avanço do offset do Kafka acontecem simultaneamente.
-
-Se qualquer falha ocorrer (queda de rede, API externa indisponível, falha no banco de dados etc.), toda a operação sofre **rollback automático**, o envio da resposta é cancelado e a mensagem original é reprocessada, garantindo:
-
-* Zero perda de dados;
-* Zero duplicação de eventos;
-* Consistência transacional entre banco e mensageria.
-
-O consumidor está configurado com:
-
-```properties
-isolation.level=read_committed
-```
-
-O produtor utiliza:
-
-```properties
-transaction-id-prefix
-```
-
-garantindo resiliência em cenários de falha, reinicialização da aplicação ou recriação de Pods.
-
----
-
-## Integração com OpenFeign (Outbound Adapter)
-
-A consulta das UFs (Estados) dos CEPs é realizada através da API pública do **ViaCEP**.
-
-Seguindo os princípios da **Clean Architecture (Ports and Adapters)**, a regra de negócio central não possui dependência direta do OpenFeign.
-
-Toda a comunicação HTTP está isolada no adapter:
-
-```java
-AddressIntegrationAdapter
-```
-
-que implementa a porta:
-
-```java
-AddressIntegrationPort
-```
-
----
-
-## Fluxo de Processamento do Worker
-
-```text
-Apache Kafka (Tópico de Entrada)
-     │
-     ▼
-[ Consume ] RequestStartedEvent
-     │
-     ├── 1. Abre Transação Spring / Kafka
-     │
-     ├── 2. [ HTTP/GET ] OpenFeign → ViaCEP API
-     │        (Consulta UF Origem e Destino)
-     │
-     ├── 3. Executa Regras de Negócio
-     │        • Cubagem
-     │        • Roteamento Regional
-     │
-     ├── 4. [ PostgreSQL ]
-     │        Salva entidade RegionProcessing
-     │
-     ├── 5. [ Produce ]
-     │        Publica RegionDefinedEvent
-     │        (UNCOMMITTED)
-     │
-     └── 6. Commit Global Atômico
-               (DB Commit + Kafka Offset Sync)
-               │
-               ▼
-Apache Kafka (Tópico de Saída)
-```
-
----
-
-## Consumo e Produção (Tópicos)
-
-### Consome de
-
-```text
-package-delivery-topic
-```
-
-**Contrato de Entrada**
-
-```text
-RequestStartedEvent.avsc
-```
-
-### Produz para
-
-```text
-package-delivery-response-topic
-```
-
-**Contrato de Saída**
-
-```text
-RegionDefinedEvent.avsc
-```
-
-Evento enriquecido com:
-
-* `region`
-* `cubedWeight`
-
----
-
-## Como Rodar o Worker Isoladamente
-
-### 1. Suba a Infraestrutura
-
-Garanta que a infraestrutura esteja em execução:
-
-* Apache Kafka
-* Schema Registry
-* PostgreSQL
-
-Todos os componentes podem ser iniciados via Docker.
-
----
-
-### 2. Compile os Schemas Avro
-
-```bash
-cd sfr-worker-region
-./mvnw clean compile -U
-```
-
----
-
-### 3. Execute a Aplicação
-
-Utilizando o profile de desenvolvimento:
-
-```bash
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=local-dev
 ```
 
----
+### Cenário 2 — Tudo em containers
 
-### 4. Teste o Fluxo
+Ideal para homologação/demonstração.
 
-Envie uma requisição para o **SFR Orchestrator API**.
-
-Nos logs do Worker Region será possível acompanhar:
-
-* Consumo do evento de entrada;
-* Consulta dos CEPs via ViaCEP;
-* Cálculo do peso cubado;
-* Definição da região logística;
-* Persistência dos dados;
-* Publicação do novo evento no Kafka.
-
-Todo o fluxo ocorre dentro de uma única transação atômica, garantindo consistência e confiabilidade no processamento orientado a eventos.
+```bash
+docker compose up -d --build   # ou: make infra-total
+docker compose down            # ou: make down
+```
 
 ---
 
-## Tecnologias Utilizadas
+## Testando o fluxo
 
-* Java 21
-* Spring Boot
-* Spring Kafka
-* Apache Kafka
-* Apache Avro
-* Schema Registry
-* PostgreSQL
-* Spring Data JPA
-* OpenFeign
-* Docker
-* Clean Architecture
-* Event-Driven Architecture (EDA)
-* Exactly-Once Semantics (EOS)
+Com o orquestrador ativo, registre uma intenção de entrega:
 
-
+```bash
 curl -i -X POST http://localhost:8080/api/delivery \
--H "Content-Type: application/json" \
--d '{
-"height": 18.5,
-"width": 18.0,
-"length": 18.0,
-"weight": 18.5,
-"originZipCode": "01001000",
-"destinationZipCode": "20001000"
-}'
+  -H "Content-Type: application/json" \
+  -d '{
+    "height": 15.5,
+    "width": 20.0,
+    "length": 30.0,
+    "weight": 2.5,
+    "originZipCode": "01001000",
+    "destinationZipCode": "20001000"
+  }'
+```
+
+Atalhos equivalentes no `Makefile`: `make valid-request` e `make invalid-request` (este último exercita as validações de CEP/dimensões).
+
+### O que acontece em background
+
+1. O `PackageDeliveryController` recebe a requisição; o `CorrelationIdInterceptor` garante um `X-Correlation-ID`.
+2. CEPs e dimensões são validados.
+3. `PackageDeliveryService.create()` persiste o `package_delivery` (status `STARTED`) **e** o `outbox_events` na mesma transação.
+4. O `OutboxRelayScheduler` publica o `RequestStartedEvent` (Avro) em `package-delivery-topic` e marca a outbox como processada.
+5. O `sfr-worker-region` consome o evento, consulta as UFs no ViaCEP, calcula região e peso cubado, persiste em `region_processing` e publica `RegionDefinedEvent` em `package-delivery-response-topic`.
+
+Para inspecionar o tráfego no tópico:
+
+```bash
+make watch-topic   # console-consumer cru
+make watch-avro    # console-consumer decodificando Avro via Schema Registry
+```
+
+---
+
+## Pontos de atenção e roadmap
+
+Itens conhecidos, mantidos aqui de forma transparente (alguns são pré-requisito para as próximas fases):
+
+**Correção / robustez**
+- **Fechar o pipeline:** implementar o `sfr-worker-definer` (consumir `package-delivery-response-topic`, definir `DeliveryType`) e um consumidor no orquestrador para avançar o `DeliveryStatus`.
+- **Governança de contrato:** hoje o `RequestStartedEvent.avsc` está duplicado em dois módulos com **namespaces diferentes**. Consolidar em um contrato canônico (módulo Avro compartilhado) para evitar divergência writer/reader no Schema Registry.
+- **Criação de tópicos:** `AutoCreateConfig` usa `replicas(3)` num broker único; ajustar para o fator de replicação do ambiente e nomear o bean de acordo com o domínio.
+- **Resiliência de consumo:** adicionar `DefaultErrorHandler` com retry limitado + **Dead Letter Topic**, evitando *poison pill* / bloqueio de partição quando o ViaCEP falha ou o CEP é inválido.
+- **Config do `worker-definer`:** corrigir o `datasource` default do `application.yml` (aponta para host/DB inexistentes).
+
+**Banco de dados**
+- Substituir `ddl-auto: update` por **migrations versionadas** (Flyway/Liquibase) e remover `show-sql: true` fora de dev.
+
+**Próximas fases (planejadas)**
+- **Observabilidade avançada:** métricas (Micrometer + Prometheus/Grafana), tracing distribuído propagado pelos headers do Kafka (correlação ponta a ponta HTTP → Kafka → workers), logs estruturados.
+- **CI/CD e qualidade:** pipeline com testes de integração (Testcontainers para Kafka + PostgreSQL), cobertura (JaCoCo) e análise estática.
+- **Kubernetes:** manifests de deploy, probes de health/readiness (Actuator).
